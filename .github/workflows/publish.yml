@@ -1,0 +1,101 @@
+name: Publish image
+
+# Manual only: Actions tab -> "Publish image" -> "Run workflow". Pick the
+# branch/tag to build from in the dropdown. Builds the `lightningd` target of
+# the root Dockerfile and pushes it to GitHub Container Registry
+# (ghcr.io/<owner>/lightningd) with the workflow's own GITHUB_TOKEN: no secrets
+# to set up. New packages are private (see ember's DEPLOY.md "Private images").
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Extra image tag (e.g. 1.2.0). Leave empty for just :sha-<short> (+ :latest on master)."
+        required: false
+        default: ""
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish lightningd image
+    runs-on: ci-runners
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/lightningd
+    steps:
+      # Full history and tags: the Dockerfile copies .git/ in, initialises the
+      # submodules from it, and the build derives its version from git.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Version
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$TAG" ]; then
+            echo "version=$TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(git describe --tags --always --dirty=-modded --abbrev=7)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
+          labels: |
+            org.opencontainers.image.title=lightningd
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+      # amd64 only: matches typical cluster nodes (as ember's publish.yml).
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: lightningd
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Registry cache, not type=gha: uploads to GitHub's cache storage
+          # stall from the self-hosted runners.
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
+
+      - name: Summary
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            echo "### lightningd"
+            echo
+            echo "Version \`$VERSION\`, commit \`$GITHUB_SHA\`. Digest \`$DIGEST\`."
+            echo
+            echo '```'
+            printf '%s\n' "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
